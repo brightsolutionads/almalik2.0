@@ -1,0 +1,183 @@
+# Single File Handling Guide: React + Node.js + Multer
+
+This is a comprehensive start-to-finish guide covering exactly how a single file (like a Blog image) is selected by a user on the frontend, sent to the server, processed by Multer, saved to a database, and eventually updated or deleted.
+
+----------------------------------------------------------------------
+1. Frontend: Capturing the File & Validating
+----------------------------------------------------------------------
+Before you can send a file, you need to catch it when the user selects it, validate it (size/type), and save it to React state. You can also generate a temporary preview URL so the user can see what they uploaded before submitting.
+
+### The HTML Input
+<input
+  type="file"
+  accept="image/*"
+  onChange={handleImage}
+/>
+
+### The React Function
+const [image, setImage] = useState(null); // Holds the RAW file object
+const [preview, setPreview] = useState(""); // Holds a temporary URL for previewing
+
+const handleImage = (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+
+  // 1. Validation
+  const maxSize = 5 * 1024 * 1024; // 5MB limit
+  if (file.size > maxSize) {
+    alert("Image must be less than 5MB");
+    e.target.value = ""; // Reset input
+    return;
+  }
+  if (!file.type.startsWith("image/")) {
+    alert("Only image files allowed");
+    e.target.value = ""; // Reset input
+    return;
+  }
+
+  // 2. Store the raw file in state so we can send it later
+  setImage(file);
+
+  // 3. Create a temporary local URL to show a preview on the screen!
+  setPreview(URL.createObjectURL(file)); 
+};
+
+----------------------------------------------------------------------
+2. Frontend: Sending the File
+----------------------------------------------------------------------
+Because files are heavy binary data, you cannot use standard JSON to send them. You must "pack" them into a `FormData` object.
+
+const handleSubmit = async (e) => {
+  e.preventDefault();
+
+  const formData = new FormData();
+  formData.append("title", form.title); // Append standard text
+
+  // Append the raw file we captured earlier
+  if (image) {
+    formData.append("image", image); 
+  }
+
+  const res = await fetch("/api/blogs/add", {
+    method: "POST",
+    body: formData, // Send the FormData box (do NOT set Content-Type header!)
+  });
+};
+
+----------------------------------------------------------------------
+3. Backend: Setting up Multer Middleware
+----------------------------------------------------------------------
+Before your server can read the `FormData`, it needs a tool called **Multer**. Multer sits in front of your routes, catches incoming files, generates a unique name, and saves them directly to your hard drive folder (e.g., `uploads/`).
+
+// middleware/upload.js
+import multer from "multer";
+import fs from "fs";
+
+// Create the folder if it doesn't exist
+if (!fs.existsSync("uploads")) fs.mkdirSync("uploads");
+
+const storage = multer.diskStorage({
+  // Tell Multer WHERE to save the file
+  destination: function (req, file, cb) {
+    cb(null, "uploads/");
+  },
+  // Tell Multer WHAT to name the file
+  filename: function (req, file, cb) {
+    // Add a timestamp so files with the same name don't overwrite each other
+    const uniqueSuffix = Date.now() + "-" + Math.round(Math.random() * 1E9);
+    cb(null, uniqueSuffix + "-" + file.originalname.replace(/\s+/g, "-"));
+  }
+});
+
+export default multer({ storage });
+
+----------------------------------------------------------------------
+4. Backend: The Routes
+----------------------------------------------------------------------
+You must attach the Multer middleware to any route that expects a file.
+
+import upload from "../middleware/upload.js";
+
+// Add Blog Route (Expect exactly one file named "image")
+router.post("/add", upload.single("image"), addBlog);
+
+----------------------------------------------------------------------
+5. Backend: Saving to the Database (Create)
+----------------------------------------------------------------------
+By the time your controller runs, **Multer has already saved the physical file to the hard drive**. It leaves you a note called `req.file` containing the file's details.
+
+export const addBlog = async (req, res) => {
+  let imageUrl = "";
+
+  // 1. Get the path from Multer
+  if (req.file) {
+    imageUrl = `/uploads/${req.file.filename}`; // e.g., "/uploads/12345-car.jpg"
+  }
+
+  // 2. Save the string path to MongoDB
+  const newBlog = new Blog({
+    title: req.body.title,
+    image: imageUrl, 
+  });
+
+  await newBlog.save();
+};
+
+----------------------------------------------------------------------
+6. Backend: Updating a File (Edit)
+----------------------------------------------------------------------
+When a user edits a post and uploads a **new** image, you must physically delete the **old** image from your hard drive so it doesn't waste space forever.
+
+import fs from "fs";
+import path from "path";
+
+export const updateBlog = async (req, res) => {
+  const existingBlog = await Blog.findById(req.params.id);
+  let imageUrl = existingBlog.image; // Assume we keep the old image
+
+  // 1. Did the user upload a NEW image?
+  if (req.file) {
+    
+    // 2. Grab the path of the old image
+    if (existingBlog.image && existingBlog.image.startsWith("/uploads/")) {
+      
+      // 3. Find exactly where it is on the Windows hard drive
+      const filePath = path.join(process.cwd(), "uploads", path.basename(existingBlog.image));
+      
+      // 4. fs.unlinkSync permanently deletes the file from the hard drive!
+      if (fs.existsSync(filePath)) {
+        fs.unlinkSync(filePath); 
+      }
+    }
+
+    // 5. Use the newly uploaded image instead
+    imageUrl = `/uploads/${req.file.filename}`;
+  }
+
+  // 6. Update MongoDB
+  await Blog.findByIdAndUpdate(req.params.id, { image: imageUrl });
+};
+
+----------------------------------------------------------------------
+7. Backend: Deleting a File (Remove)
+----------------------------------------------------------------------
+When a user deletes an entire post, you must also delete the attached image file from the hard drive.
+
+export const deleteBlog = async (req, res) => {
+  const blog = await Blog.findById(req.params.id);
+
+  // 1. Check if the blog has a local image attached
+  if (blog.image && blog.image.startsWith("/uploads/")) {
+    
+    // 2. Find it on the hard drive
+    const filePath = path.join(process.cwd(), "uploads", path.basename(blog.image));
+    
+    // 3. Delete it from the hard drive
+    if (fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+    }
+  }
+
+  // 4. Delete the text record from MongoDB
+  await Blog.findByIdAndDelete(req.params.id);
+};
